@@ -1,0 +1,52 @@
+name: Render Encrypted Ep01 Shorts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  shorts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RENDER_KEY: ${{ secrets.RENDER_KEY }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg openssl
+      - name: Decrypt Ep01 bundle
+        run: |
+          mkdir -p /tmp/work
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -in bundle/ep01_shorts.tar.gz.enc \
+            -pass env:RENDER_KEY \
+          | tar -xz -C /tmp/work
+      - name: Render 3 native 9:16 Shorts
+        working-directory: /tmp/work
+        run: |
+          npm install --no-audit --no-fund
+          mkdir -p out
+          for n in 1 2 3; do
+            FFMPEG=/usr/bin/ffmpeg node render/render.mjs --doc short_${n} --quality prod --workers 4 --out out --name short_${n}.mp4
+          done
+          ls -lh out/short_*.mp4
+      - name: Encrypt & publish Release
+        working-directory: /tmp/work/out
+        run: |
+          tar -czf /tmp/ep01_shorts.tar.gz short_1.mp4 short_2.mp4 short_3.mp4
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in /tmp/ep01_shorts.tar.gz \
+            -out /tmp/ep01_shorts.tar.gz.enc \
+            -pass env:RENDER_KEY
+          rm -f /tmp/ep01_shorts.tar.gz short_*.mp4
+          TAG="ep01-shorts-${{ github.run_number }}"
+          gh release create "$TAG" /tmp/ep01_shorts.tar.gz.enc \
+            -R "${{ github.repository }}" \
+            --title "Encrypted Ep01 Shorts $TAG" \
+            --notes "Encrypted Ep01 short_1/2/3.mp4."
