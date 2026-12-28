@@ -48,22 +48,25 @@ jobs:
               "You will never see it. It is packed with sand and mud, buried beneath the city. "
               "How did a gorge that deep end up underneath one of the world's oldest rivers?"
           )
-          voice = model.get_state_for_audio_prompt("/tmp/tts/ref.wav")
-          audio = model.generate_audio(voice, text)
-          wav = audio.numpy() if hasattr(audio, "numpy") else np.asarray(audio)
-          wav = np.squeeze(wav).astype(np.float32)
-          sf.write("/tmp/tts/pocket_charon_test.wav", wav, model.sample_rate)
-          print(f"Wrote {len(wav)/model.sample_rate:.2f}s sample")
+          for v in ("george", "michael", "peter_yearsley"):
+              voice = model.get_state_for_audio_prompt(v)
+              audio = model.generate_audio(voice, text)
+              wav = audio.numpy() if hasattr(audio, "numpy") else np.asarray(audio)
+              wav = np.squeeze(wav).astype(np.float32)
+              out = f"/tmp/tts/pocket_{v}.wav"
+              sf.write(out, wav, model.sample_rate)
+              print(f"Wrote {out}: {len(wav)/model.sample_rate:.2f}s")
           EOF
 
       - name: Encrypt & upload sample to Release
         run: |
+          tar -czf /tmp/tts/pocket_samples.tar.gz -C /tmp/tts pocket_george.wav pocket_michael.wav pocket_peter_yearsley.wav
           openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
-            -in /tmp/tts/pocket_charon_test.wav \
-            -out /tmp/tts/pocket_charon_test.wav.enc \
+            -in /tmp/tts/pocket_samples.tar.gz \
+            -out /tmp/tts/pocket_samples.tar.gz.enc \
             -pass env:RENDER_KEY
-          rm -f /tmp/tts/ref.wav /tmp/tts/pocket_charon_test.wav
+          rm -f /tmp/tts/*.wav /tmp/tts/pocket_samples.tar.gz
           TAG="pocket-test-${{ github.run_number }}"
-          gh release create "$TAG" /tmp/tts/pocket_charon_test.wav.enc \
-            --title "Pocket TTS Clone Test $TAG" \
-            --notes "Encrypted 15s test sample."
+          gh release create "$TAG" /tmp/tts/pocket_samples.tar.gz.enc \
+            --title "Pocket TTS Samples $TAG" \
+            --notes "Encrypted 15s preset samples."
