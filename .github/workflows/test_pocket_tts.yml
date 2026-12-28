@@ -23,7 +23,7 @@ jobs:
       - name: Install pocket-tts & soundfile (CPU)
         run: |
           pip install --quiet --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
-          pip install --quiet --no-cache-dir pocket-tts soundfile scipy
+          pip install --quiet --no-cache-dir pocket-tts soundfile scipy "tokenizers<0.22"
 
       - name: Decrypt Charon 8s reference clip
         run: |
