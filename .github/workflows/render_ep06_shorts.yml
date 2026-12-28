@@ -30,7 +30,7 @@ jobs:
       - name: Render 3 native 9:16 Shorts
         working-directory: /tmp/work
         run: |
-          npm ci --no-audit --no-fund
+          npm install --no-audit --no-fund
           mkdir -p out
           for n in 1 2 3; do
             FFMPEG=/usr/bin/ffmpeg node render/shorts/render_short.mjs "$n"
