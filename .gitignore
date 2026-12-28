@@ -1,0 +1,10 @@
+.DS_Store
+*.key
+*_key
+*.tar.gz
+*.mp4
+*.m4a
+*.wav
+*.flac
+*.png
+decrypted_out/

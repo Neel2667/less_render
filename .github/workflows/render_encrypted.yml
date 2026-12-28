@@ -1,0 +1,199 @@
+name: Render Encrypted Episode
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode_tag:
+        description: "Short label for the Release (e.g. ep05 or ep06)"
+        required: true
+        default: "ep"
+      render_shorts:
+        description: "Render companion Shorts (if present)"
+        type: boolean
+        default: true
+      build_previews:
+        description: "Generate thumbs and proof sheets (if scripts exist)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  render_chapter:
+    name: Render ${{ matrix.chapter }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        chapter: [ch01, ch02, ch03, ch04, ch05, ch06, ch07, ch08]
+    env:
+      RENDER_KEY: ${{ secrets.RENDER_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node & ffmpeg
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg openssl
+
+      - name: Decrypt episode bundle
+        run: |
+          test -n "$RENDER_KEY" || { echo "RENDER_KEY secret missing"; exit 1; }
+          mkdir -p /tmp/work
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -in bundle/episode.tar.gz.enc \
+            -pass env:RENDER_KEY \
+          | tar -xz -C /tmp/work
+
+      - name: Install Node dependencies
+        working-directory: /tmp/work
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Render chapter ${{ matrix.chapter }}
+        working-directory: /tmp/work
+        run: |
+          mkdir -p out
+          FFMPEG=/usr/bin/ffmpeg node render/render.mjs "${{ matrix.chapter }}"
+          ls -lh out/
+
+      - name: Encrypt rendered chapter
+        working-directory: /tmp/work
+        run: |
+          mkdir -p /tmp/enc
+          SRC=$(ls out/*${{ matrix.chapter }}*.mp4 | head -n 1)
+          test -f "$SRC" || { echo "Chapter MP4 not found for ${{ matrix.chapter }}"; exit 1; }
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in "$SRC" \
+            -out "/tmp/enc/${{ matrix.chapter }}.mp4.enc" \
+            -pass env:RENDER_KEY
+          rm -rf /tmp/work
+
+      - name: Upload encrypted chapter artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: enc-${{ matrix.chapter }}
+          path: /tmp/enc/${{ matrix.chapter }}.mp4.enc
+          retention-days: 1
+
+  assemble_and_release:
+    name: Assemble & Encrypt Release
+    needs: render_chapter
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RENDER_KEY: ${{ secrets.RENDER_KEY }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node & ffmpeg
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg openssl
+
+      - name: Decrypt episode bundle
+        run: |
+          test -n "$RENDER_KEY" || { echo "RENDER_KEY secret missing"; exit 1; }
+          mkdir -p /tmp/work /tmp/enc_in /tmp/release_assets
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -in bundle/episode.tar.gz.enc \
+            -pass env:RENDER_KEY \
+          | tar -xz -C /tmp/work
+
+      - name: Download & decrypt chapter MP4s
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/enc_in
+          pattern: enc-ch*
+          merge-multiple: true
+
+      - name: Concat chapters & mux master audio
+        run: |
+          mkdir -p /tmp/chapters
+          : > /tmp/chapters/list.txt
+          for ch in ch01 ch02 ch03 ch04 ch05 ch06 ch07 ch08; do
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+              -in "/tmp/enc_in/${ch}.mp4.enc" \
+              -out "/tmp/chapters/${ch}.mp4" \
+              -pass env:RENDER_KEY
+            echo "file '/tmp/chapters/${ch}.mp4'" >> /tmp/chapters/list.txt
+          done
+          ffmpeg -y -hide_banner -loglevel error -f concat -safe 0 -i /tmp/chapters/list.txt -c copy /tmp/chapters/video_only.mp4
+          if [ -f /tmp/work/audio/master_long.m4a ]; then
+            ffmpeg -y -hide_banner -loglevel error \
+              -i /tmp/chapters/video_only.mp4 \
+              -i /tmp/work/audio/master_long.m4a \
+              -map 0:v:0 -map 1:a:0 \
+              -c:v copy -c:a copy -shortest -movflags +faststart \
+              /tmp/chapters/long.mp4
+          else
+            mv /tmp/chapters/video_only.mp4 /tmp/chapters/long.mp4
+          fi
+          ls -lh /tmp/chapters/long.mp4
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in /tmp/chapters/long.mp4 \
+            -out /tmp/release_assets/long.mp4.enc \
+            -pass env:RENDER_KEY
+          rm -rf /tmp/chapters /tmp/enc_in
+
+      - name: Generate encrypted previews & Shorts (optional)
+        working-directory: /tmp/work
+        run: |
+          if [ "${{ inputs.build_previews }}" = "true" ] || [ "${{ inputs.render_shorts }}" = "true" ]; then
+            if [ -f package-lock.json ]; then
+              npm ci --no-audit --no-fund
+            else
+              npm install --no-audit --no-fund
+            fi
+          fi
+          if [ "${{ inputs.build_previews }}" = "true" ]; then
+            [ -f render/thumbs.mjs ] && FFMPEG=/usr/bin/ffmpeg node render/thumbs.mjs || true
+            [ -f tools/contact_sheet.mjs ] && FFMPEG=/usr/bin/ffmpeg node tools/contact_sheet.mjs || true
+            [ -f tools/shorts_proof.mjs ] && FFMPEG=/usr/bin/ffmpeg node tools/shorts_proof.mjs || true
+            if [ -d thumbs ] || [ -d proof ]; then
+              tar -czf /tmp/previews.tar.gz $([ -d thumbs ] && echo thumbs) $([ -d proof ] && echo proof)
+              openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+                -in /tmp/previews.tar.gz \
+                -out /tmp/release_assets/previews.tar.gz.enc \
+                -pass env:RENDER_KEY
+              rm -f /tmp/previews.tar.gz
+            fi
+          fi
+          if [ "${{ inputs.render_shorts }}" = "true" ]; then
+            mkdir -p out/shorts
+            if [ -f render/shorts/render.mjs ]; then
+              for n in 1 2 3; do FFMPEG=/usr/bin/ffmpeg node render/shorts/render.mjs "$n" || true; done
+            elif [ -f render/shorts/render_short.mjs ]; then
+              for n in 1 2 3; do FFMPEG=/usr/bin/ffmpeg node render/shorts/render_short.mjs "$n" || true; done
+            fi
+            if ls out/short*.mp4 out/shorts/*.mp4 >/dev/null 2>&1; then
+              tar -czf /tmp/shorts.tar.gz $(ls out/short*.mp4 out/shorts/*.mp4 2>/dev/null)
+              openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+                -in /tmp/shorts.tar.gz \
+                -out /tmp/release_assets/shorts.tar.gz.enc \
+                -pass env:RENDER_KEY
+              rm -f /tmp/shorts.tar.gz
+            fi
+          fi
+          rm -rf /tmp/work
+
+      - name: Publish encrypted Release assets
+        run: |
+          TAG="render-${{ inputs.episode_tag }}-${{ github.run_number }}"
+          ls -lh /tmp/release_assets/
+          gh release create "$TAG" /tmp/release_assets/*.enc \
+            --title "Encrypted Render $TAG" \
+            --notes "Encrypted with AES-256-CBC (PBKDF2 SHA-256). Decrypt locally with tools/download_and_decrypt.sh."
