@@ -175,12 +175,14 @@ jobs:
           if [ "${{ inputs.render_shorts }}" = "true" ]; then
             mkdir -p out/shorts
             if [ -f render/shorts/render.mjs ]; then
-              for n in 1 2 3; do FFMPEG=/usr/bin/ffmpeg node render/shorts/render.mjs "$n" || true; done
+              for n in 1 2 3; do FFMPEG=/usr/bin/ffmpeg node render/shorts/render.mjs "$n" || echo "WARN: short $n render failed"; done
             elif [ -f render/shorts/render_short.mjs ]; then
-              for n in 1 2 3; do FFMPEG=/usr/bin/ffmpeg node render/shorts/render_short.mjs "$n" || true; done
+              for n in 1 2 3; do FFMPEG=/usr/bin/ffmpeg node render/shorts/render_short.mjs "$n" || echo "WARN: short $n render failed"; done
             fi
-            if ls out/short*.mp4 out/shorts/*.mp4 >/dev/null 2>&1; then
-              tar -czf /tmp/shorts.tar.gz $(ls out/short*.mp4 out/shorts/*.mp4 2>/dev/null)
+            mapfile -t SHORTS_MP4 < <(find out -maxdepth 2 -type f -name "short*.mp4" | sort)
+            echo "Found Shorts MP4s: ${SHORTS_MP4[*]:-none}"
+            if [ "${#SHORTS_MP4[@]}" -gt 0 ]; then
+              tar -czf /tmp/shorts.tar.gz "${SHORTS_MP4[@]}"
               openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
                 -in /tmp/shorts.tar.gz \
                 -out /tmp/release_assets/shorts.tar.gz.enc \
