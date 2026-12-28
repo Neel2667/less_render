@@ -1,0 +1,69 @@
+name: Test Pocket TTS Voice Clone
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  clone_test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RENDER_KEY: ${{ secrets.RENDER_KEY }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pocket-tts & soundfile (CPU)
+        run: |
+          pip install --quiet --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet --no-cache-dir pocket-tts soundfile scipy
+
+      - name: Decrypt Charon 8s reference clip
+        run: |
+          test -n "$RENDER_KEY" || { echo "RENDER_KEY missing"; exit 1; }
+          mkdir -p /tmp/tts
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -in bundle/charon_ref_8s.wav.enc \
+            -out /tmp/tts/ref.wav \
+            -pass env:RENDER_KEY
+
+      - name: Generate cloned Ep05 opening sample
+        run: |
+          python3 - <<'EOF'
+          import soundfile as sf
+          import numpy as np
+          from pocket_tts import TTSModel
+
+          model = TTSModel.load_model()
+          print("Loaded Pocket TTS model, sr =", model.sample_rate)
+          text = (
+              "Under Cairo hides a canyon deeper than the Grand Canyon. "
+              "You will never see it. It is packed with sand and mud, buried beneath the city. "
+              "How did a gorge that deep end up underneath one of the world's oldest rivers?"
+          )
+          voice = model.get_state_for_audio_prompt("/tmp/tts/ref.wav")
+          audio = model.generate_audio(voice, text)
+          wav = audio.numpy() if hasattr(audio, "numpy") else np.asarray(audio)
+          wav = np.squeeze(wav).astype(np.float32)
+          sf.write("/tmp/tts/pocket_charon_test.wav", wav, model.sample_rate)
+          print(f"Wrote {len(wav)/model.sample_rate:.2f}s sample")
+          EOF
+
+      - name: Encrypt & upload sample to Release
+        run: |
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in /tmp/tts/pocket_charon_test.wav \
+            -out /tmp/tts/pocket_charon_test.wav.enc \
+            -pass env:RENDER_KEY
+          rm -f /tmp/tts/ref.wav /tmp/tts/pocket_charon_test.wav
+          TAG="pocket-test-${{ github.run_number }}"
+          gh release create "$TAG" /tmp/tts/pocket_charon_test.wav.enc \
+            --title "Pocket TTS Clone Test $TAG" \
+            --notes "Encrypted 15s test sample."
