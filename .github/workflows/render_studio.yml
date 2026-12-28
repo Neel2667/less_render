@@ -51,5 +51,6 @@ jobs:
           rm -f /tmp/fiverr_videos.tar.gz long.mp4 showreel.mp4
           TAG="fiverr-tinyorbit-${{ github.run_number }}"
           gh release create "$TAG" /tmp/fiverr_videos.tar.gz.enc \
+            -R "${{ github.repository }}" \
             --title "Encrypted Tiny Orbit $TAG" \
             --notes "Encrypted long.mp4 + showreel.mp4."
