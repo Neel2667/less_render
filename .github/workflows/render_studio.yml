@@ -1,0 +1,55 @@
+name: Render Encrypted Studio Videos
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RENDER_KEY: ${{ secrets.RENDER_KEY }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ffmpeg & Python audio deps
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg openssl
+          pip install --quiet numpy scipy soundfile imageio-ffmpeg
+      - name: Decrypt studio bundle
+        run: |
+          mkdir -p /tmp/work
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -in bundle/studio.tar.gz.enc \
+            -pass env:RENDER_KEY \
+          | tar -xz -C /tmp/work
+      - name: Build audio mixes & render long + showreel
+        working-directory: /tmp/work/studio
+        run: |
+          npm ci --no-audit --no-fund
+          python3 audio.py
+          FFMPEG=/usr/bin/ffmpeg node --expose-gc render.mjs long
+          FFMPEG=/usr/bin/ffmpeg node --expose-gc render.mjs showreel
+          ls -lh out/*.mp4
+      - name: Encrypt & upload outputs to Release
+        working-directory: /tmp/work/studio/out
+        run: |
+          tar -czf /tmp/fiverr_videos.tar.gz long.mp4 showreel.mp4
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in /tmp/fiverr_videos.tar.gz \
+            -out /tmp/fiverr_videos.tar.gz.enc \
+            -pass env:RENDER_KEY
+          rm -f /tmp/fiverr_videos.tar.gz long.mp4 showreel.mp4
+          TAG="fiverr-tinyorbit-${{ github.run_number }}"
+          gh release create "$TAG" /tmp/fiverr_videos.tar.gz.enc \
+            --title "Encrypted Tiny Orbit $TAG" \
+            --notes "Encrypted long.mp4 + showreel.mp4."
