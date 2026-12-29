@@ -1,0 +1,381 @@
+name: Render Outfactly Encrypted
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode_tag:
+        description: "Release tag label (e.g. outfactly-ep01)"
+        required: true
+        default: "outfactly-ep01"
+      render_shorts:
+        description: "Render 3 companion native 9:16 Shorts"
+        type: boolean
+        default: true
+      build_previews:
+        description: "Generate thumbs and proof contact sheets"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  prepare_assets:
+    name: Prepare Fonts, Logo & Encrypted Audio
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RENDER_KEY: ${{ secrets.RENDER_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg openssl unzip curl
+
+      - name: Decrypt source bundle
+        run: |
+          test -n "$RENDER_KEY" || { echo "RENDER_KEY secret missing"; exit 1; }
+          mkdir -p /tmp/work /tmp/enc /tmp/kokoro /tmp/whisper
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -in bundle/episode.tar.gz.enc \
+            -pass env:RENDER_KEY \
+          | tar -xz -C /tmp/work
+
+      - name: Fetch required fonts (Space Grotesk & JetBrains Mono)
+        run: |
+          mkdir -p /tmp/work/fonts
+          python3 - <<'PY'
+          import io, re, urllib.request, zipfile
+
+          UA = "Mozilla/5.0 (Windows NT 6.1; rv:10.0) Gecko/20100101 Firefox/10.0"
+
+          def fetch_css_font(url, out_path):
+              req = urllib.request.Request(url, headers={"User-Agent": UA})
+              css = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace")
+              m = re.search(r"url\((https://[^)]+\.(?:ttf|otf))\)", css)
+              if not m:
+                  raise RuntimeError(f"No TTF url in CSS for {url}: {css[:300]}")
+              data = urllib.request.urlopen(m.group(1), timeout=30).read()
+              open(out_path, "wb").write(data)
+              print("Saved", out_path, len(data), "bytes")
+
+          fetch_css_font("https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500&display=swap", "/tmp/work/fonts/SpaceGrotesk-Medium.ttf")
+          fetch_css_font("https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@700&display=swap", "/tmp/work/fonts/SpaceGrotesk-Bold.ttf")
+          fetch_css_font("https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500&display=swap", "/tmp/work/fonts/JetBrainsMono-Medium.ttf")
+          fetch_css_font("https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@700&display=swap", "/tmp/work/fonts/JetBrainsMono-Bold.ttf")
+          PY
+          ls -lh /tmp/work/fonts/
+
+      - name: Install Python audio & image dependencies
+        run: |
+          pip install --quiet --no-cache-dir kokoro-onnx faster-whisper soundfile numpy scipy pyloudnorm pillow
+
+      - name: Prepare @Outfactly circular logo
+        run: |
+          mkdir -p /tmp/work/assets
+          python3 - <<'PY'
+          import io, os, re, urllib.request
+          from PIL import Image, ImageDraw, ImageFont
+
+          out = "/tmp/work/assets/logo_circle.png"
+          if os.path.exists(out) and os.path.getsize(out) > 1000:
+              print("Using bundled logo:", os.path.getsize(out), "bytes")
+              raise SystemExit(0)
+
+          img = None
+          try:
+              req = urllib.request.Request(
+                  "https://www.youtube.com/@Outfactly",
+                  headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0 Safari/537.36"},
+              )
+              html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")
+              m = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', html)
+              if m:
+                  raw = urllib.request.urlopen(m.group(1), timeout=20).read()
+                  img = Image.open(io.BytesIO(raw)).convert("RGBA").resize((512, 512), Image.LANCZOS)
+                  print("Fetched live @Outfactly avatar:", len(raw), "bytes")
+          except Exception as e:
+              print("Live avatar fetch failed, using clean fallback emblem:", e)
+
+          if img is None:
+              img = Image.new("RGBA", (512, 512), (18, 28, 43, 255))
+              d = ImageDraw.Draw(img)
+              d.ellipse((16, 16, 496, 496), fill=(18, 28, 43, 255), outline=(0, 212, 255, 255), width=16)
+              try:
+                  font = ImageFont.truetype("/tmp/work/fonts/SpaceGrotesk-Bold.ttf", 220)
+              except Exception:
+                  font = ImageFont.load_default()
+              bbox = d.textbbox((0, 0), "OF", font=font)
+              tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+              d.text(((512 - tw) / 2 - bbox[0], (512 - th) / 2 - bbox[1]), "OF", fill=(245, 241, 232, 255), font=font)
+
+          mask = Image.new("L", (512, 512), 0)
+          ImageDraw.Draw(mask).ellipse((0, 0, 511, 511), fill=255)
+          circ = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+          circ.paste(img, (0, 0), mask)
+          circ.save(out, "PNG")
+          print("Saved", out, os.path.getsize(out), "bytes")
+          PY
+
+      - name: Download Kokoro-82M voice models
+        run: |
+          curl -sSL -o /tmp/kokoro/kokoro.onnx "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
+          curl -sSL -o /tmp/kokoro/voices.bin "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
+          ls -lh /tmp/kokoro/
+
+      - name: Install Node renderer dependencies
+        working-directory: /tmp/work
+        run: npm install --no-audit --no-fund
+
+      - name: Generate narration, word-locked timelines, cues & mastered audio
+        working-directory: /tmp/work
+        run: |
+          KOKORO_DIR=/tmp/kokoro WHISPER_DIR=/tmp/whisper python3 tools/tts_master.py all
+          node render/engine.mjs --cues
+          FFMPEG=/usr/bin/ffmpeg python3 tools/mix_audio.py
+          ls -lh audio/ audio/vo/
+
+      - name: Generate thumbnails & run audit
+        working-directory: /tmp/work
+        run: |
+          if [ "${{ inputs.build_previews }}" = "true" ]; then
+            node tools/make_thumbs.mjs || echo "WARN: make_thumbs failed"
+            node tools/audit_edit.mjs || echo "WARN: audit_edit reported issues"
+          fi
+          ls -lh thumbs/ proof/ || true
+
+      - name: Encrypt prepared project bundle
+        working-directory: /tmp/work
+        run: |
+          tar --exclude=node_modules -czf /tmp/prepared.tar.gz .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in /tmp/prepared.tar.gz \
+            -out /tmp/enc/prepared.tar.gz.enc \
+            -pass env:RENDER_KEY
+          rm -f /tmp/prepared.tar.gz
+          ls -lh /tmp/enc/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enc-prepared
+          path: /tmp/enc/prepared.tar.gz.enc
+          retention-days: 1
+
+  render_chapter:
+    name: Render ${{ matrix.chapter }}
+    needs: prepare_assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        chapter: [ch01, ch02, ch03, ch04, ch05, ch06, ch07, ch08]
+    env:
+      RENDER_KEY: ${{ secrets.RENDER_KEY }}
+    steps:
+      - name: Setup Node & ffmpeg
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg openssl
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: enc-prepared
+          path: /tmp/enc_in
+
+      - name: Decrypt & install deps
+        run: |
+          mkdir -p /tmp/work /tmp/enc
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -in /tmp/enc_in/prepared.tar.gz.enc \
+            -pass env:RENDER_KEY \
+          | tar -xz -C /tmp/work
+          cd /tmp/work && npm install --no-audit --no-fund
+
+      - name: Render chapter ${{ matrix.chapter }}
+        working-directory: /tmp/work
+        run: |
+          mkdir -p out
+          node render/engine.mjs --chapter "${{ matrix.chapter }}" "out/${{ matrix.chapter }}.mp4"
+          ls -lh out/
+
+      - name: Encrypt rendered chapter
+        working-directory: /tmp/work
+        run: |
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in "out/${{ matrix.chapter }}.mp4" \
+            -out "/tmp/enc/${{ matrix.chapter }}.mp4.enc" \
+            -pass env:RENDER_KEY
+          rm -rf /tmp/work /tmp/enc_in
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enc-${{ matrix.chapter }}
+          path: /tmp/enc/${{ matrix.chapter }}.mp4.enc
+          retention-days: 1
+
+  render_shorts:
+    name: Render Short ${{ matrix.n }}
+    needs: prepare_assets
+    if: ${{ inputs.render_shorts }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+    env:
+      RENDER_KEY: ${{ secrets.RENDER_KEY }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg openssl
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: enc-prepared
+          path: /tmp/enc_in
+
+      - name: Decrypt & install deps
+        run: |
+          mkdir -p /tmp/work /tmp/enc
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -in /tmp/enc_in/prepared.tar.gz.enc \
+            -pass env:RENDER_KEY \
+          | tar -xz -C /tmp/work
+          cd /tmp/work && npm install --no-audit --no-fund
+
+      - name: Render Short ${{ matrix.n }}
+        working-directory: /tmp/work
+        run: |
+          mkdir -p out
+          node render/engine.mjs --short "${{ matrix.n }}" "out/short_${{ matrix.n }}.mp4"
+          ls -lh out/
+
+      - name: Encrypt Short ${{ matrix.n }}
+        working-directory: /tmp/work
+        run: |
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in "out/short_${{ matrix.n }}.mp4" \
+            -out "/tmp/enc/short_${{ matrix.n }}.mp4.enc" \
+            -pass env:RENDER_KEY
+          rm -rf /tmp/work /tmp/enc_in
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enc-short-${{ matrix.n }}
+          path: /tmp/enc/short_${{ matrix.n }}.mp4.enc
+          retention-days: 1
+
+  assemble_and_release:
+    name: Assemble & Publish Encrypted Release
+    needs: [prepare_assets, render_chapter, render_shorts]
+    if: ${{ !failure() && !cancelled() && needs.render_chapter.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RENDER_KEY: ${{ secrets.RENDER_KEY }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg openssl
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: enc-prepared
+          path: /tmp/enc_in
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/enc_ch
+          pattern: enc-ch*
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.render_shorts }}
+        with:
+          path: /tmp/enc_sh
+          pattern: enc-short-*
+          merge-multiple: true
+
+      - name: Decrypt, concat chapters, mux audio & encrypt final assets
+        run: |
+          mkdir -p /tmp/work /tmp/chapters /tmp/release_assets
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -in /tmp/enc_in/prepared.tar.gz.enc \
+            -pass env:RENDER_KEY \
+          | tar -xz -C /tmp/work
+
+          : > /tmp/chapters/list.txt
+          for ch in ch01 ch02 ch03 ch04 ch05 ch06 ch07 ch08; do
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+              -in "/tmp/enc_ch/${ch}.mp4.enc" \
+              -out "/tmp/chapters/${ch}.mp4" \
+              -pass env:RENDER_KEY
+            echo "file '/tmp/chapters/${ch}.mp4'" >> /tmp/chapters/list.txt
+          done
+
+          ffmpeg -y -hide_banner -loglevel error -f concat -safe 0 -i /tmp/chapters/list.txt -c copy /tmp/chapters/video_only.mp4
+          ffmpeg -y -hide_banner -loglevel error \
+            -i /tmp/chapters/video_only.mp4 \
+            -i /tmp/work/audio/master_long.m4a \
+            -map 0:v:0 -map 1:a:0 \
+            -c:v copy -c:a copy -shortest -movflags +faststart \
+            /tmp/chapters/long.mp4
+          ls -lh /tmp/chapters/long.mp4
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in /tmp/chapters/long.mp4 \
+            -out /tmp/release_assets/long.mp4.enc \
+            -pass env:RENDER_KEY
+
+          if [ "${{ inputs.render_shorts }}" = "true" ] && [ -d /tmp/enc_sh ]; then
+            mkdir -p /tmp/shorts_out
+            for n in 1 2 3; do
+              if [ -f "/tmp/enc_sh/short_${n}.mp4.enc" ]; then
+                openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+                  -in "/tmp/enc_sh/short_${n}.mp4.enc" \
+                  -out "/tmp/shorts_out/short_${n}.mp4" \
+                  -pass env:RENDER_KEY
+              fi
+            done
+            tar -czf /tmp/shorts.tar.gz -C /tmp/shorts_out .
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+              -in /tmp/shorts.tar.gz \
+              -out /tmp/release_assets/shorts.tar.gz.enc \
+              -pass env:RENDER_KEY
+          fi
+
+          cd /tmp/work
+          ITEMS=""
+          for p in thumbs proof deliverables upload-pack.md research_ledger.md assets/logo_circle.png; do
+            [ -e "$p" ] && ITEMS="$ITEMS $p"
+          done
+          if [ -n "$ITEMS" ]; then
+            tar -czf /tmp/previews.tar.gz $ITEMS
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+              -in /tmp/previews.tar.gz \
+              -out /tmp/release_assets/previews.tar.gz.enc \
+              -pass env:RENDER_KEY
+          fi
+
+          ls -lh /tmp/release_assets/
+
+      - name: Publish encrypted Release assets
+        run: |
+          TAG="render-${{ inputs.episode_tag }}-${{ github.run_number }}"
+          gh release create "$TAG" /tmp/release_assets/*.enc \
+            --title "Encrypted Render $TAG" \
+            --notes "Outfactly Ep01 encrypted with AES-256-CBC (PBKDF2 SHA-256)."
