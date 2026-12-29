@@ -52,26 +52,10 @@ jobs:
       - name: Fetch required fonts (Space Grotesk & JetBrains Mono)
         run: |
           mkdir -p /tmp/work/fonts
-          python3 - <<'PY'
-          import io, re, urllib.request, zipfile
-
-          UA = "Mozilla/5.0 (Windows NT 6.1; rv:10.0) Gecko/20100101 Firefox/10.0"
-
-          def fetch_css_font(url, out_path):
-              req = urllib.request.Request(url, headers={"User-Agent": UA})
-              css = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace")
-              m = re.search(r"url\((https://[^)]+\.(?:ttf|otf))\)", css)
-              if not m:
-                  raise RuntimeError(f"No TTF url in CSS for {url}: {css[:300]}")
-              data = urllib.request.urlopen(m.group(1), timeout=30).read()
-              open(out_path, "wb").write(data)
-              print("Saved", out_path, len(data), "bytes")
-
-          fetch_css_font("https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500&display=swap", "/tmp/work/fonts/SpaceGrotesk-Medium.ttf")
-          fetch_css_font("https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@700&display=swap", "/tmp/work/fonts/SpaceGrotesk-Bold.ttf")
-          fetch_css_font("https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500&display=swap", "/tmp/work/fonts/JetBrainsMono-Medium.ttf")
-          fetch_css_font("https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@700&display=swap", "/tmp/work/fonts/JetBrainsMono-Bold.ttf")
-          PY
+          curl -fsSL -o /tmp/work/fonts/SpaceGrotesk-Medium.ttf "https://fonts.gstatic.com/s/spacegrotesk/v22/V8mQoQDjQSkFtoMM3T6r8E7mF71Q-gOoraIAEj7aUUsj.ttf"
+          curl -fsSL -o /tmp/work/fonts/SpaceGrotesk-Bold.ttf "https://fonts.gstatic.com/s/spacegrotesk/v22/V8mQoQDjQSkFtoMM3T6r8E7mF71Q-gOoraIAEj4PVksj.ttf"
+          curl -fsSL -o /tmp/work/fonts/JetBrainsMono-Medium.ttf "https://fonts.gstatic.com/s/jetbrainsmono/v24/tDbY2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8-qxjPQ.ttf"
+          curl -fsSL -o /tmp/work/fonts/JetBrainsMono-Bold.ttf "https://fonts.gstatic.com/s/jetbrainsmono/v24/tDbY2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8L6tjPQ.ttf"
           ls -lh /tmp/work/fonts/
 
       - name: Install Python audio & image dependencies
