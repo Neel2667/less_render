@@ -71,6 +71,9 @@ jobs:
       - name: Render 1080p30 MP4 (fast JPEG pipe + bt709 + -14 LUFS)
         working-directory: /tmp/work
         run: |
+          if [ -f scripts/export_standalone.mjs ]; then
+            npm run build
+          fi
           node render_video.mjs --workers "${{ steps.meta.outputs.workers }}"
           if [ -f render_short.mjs ]; then
             node render_short.mjs
