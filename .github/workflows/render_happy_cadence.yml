@@ -1,0 +1,83 @@
+name: Render Happy Cadence Encrypted
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode_tag:
+        description: "Release tag label (e.g. happy-cadence-ep01, happy-cadence-ep02, marathi-ep01)"
+        required: true
+        default: "happy-cadence-ep01"
+      workers:
+        description: "Parallel Chromium worker pages (2-4 recommended on ubuntu-latest)"
+        required: false
+        default: "4"
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    name: Render ${{ inputs.episode_tag }} (Encrypted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RENDER_KEY: ${{ secrets.RENDER_KEY }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install ffmpeg & openssl
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg openssl
+
+      - name: Decrypt episode bundle
+        run: |
+          test -n "$RENDER_KEY" || { echo "RENDER_KEY secret missing"; exit 1; }
+          mkdir -p /tmp/work /tmp/release_assets
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -in bundle/episode.tar.gz.enc \
+            -pass env:RENDER_KEY \
+          | tar -xz -C /tmp/work
+          ls -la /tmp/work
+
+      - name: Install Node & Playwright Chromium dependencies
+        working-directory: /tmp/work
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Render 1080p30 MP4 (fast JPEG pipe + bt709 + -14 LUFS)
+        working-directory: /tmp/work
+        run: |
+          node render_video.mjs --workers "${{ inputs.workers }}"
+          ls -lh out/
+
+      - name: Encrypt finished MP4 & proof sheet
+        working-directory: /tmp/work
+        run: |
+          for mp4 in out/*.mp4; do
+            [ -f "$mp4" ] || { echo "No MP4 found in out/"; exit 1; }
+            base="$(basename "$mp4")"
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+              -in "$mp4" \
+              -out "/tmp/release_assets/${base}.enc" \
+              -pass env:RENDER_KEY
+          done
+          if [ -f proof/proof_sheet.png ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+              -in proof/proof_sheet.png \
+              -out /tmp/release_assets/proof_sheet.png.enc \
+              -pass env:RENDER_KEY
+          fi
+          rm -rf /tmp/work
+          ls -lh /tmp/release_assets/
+
+      - name: Publish encrypted GitHub Release
+        run: |
+          TAG="render-${{ inputs.episode_tag }}-${{ github.run_number }}"
+          gh release create "$TAG" /tmp/release_assets/*.enc \
+            --title "Encrypted Render $TAG" \
+            --notes "Happy Cadence (${{ inputs.episode_tag }}) encrypted with AES-256-CBC (PBKDF2 SHA-256)."
