@@ -72,6 +72,9 @@ jobs:
         working-directory: /tmp/work
         run: |
           node render_video.mjs --workers "${{ steps.meta.outputs.workers }}"
+          if [ -f render_short.mjs ]; then
+            node render_short.mjs
+          fi
           ls -lh out/
 
       - name: Encrypt finished MP4 & proof sheet
