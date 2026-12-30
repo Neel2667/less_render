@@ -1,6 +1,10 @@
 name: Render Happy Cadence Encrypted
 
 on:
+  push:
+    branches: [happy-cadence]
+    paths:
+      - "bundle/episode.tar.gz.enc"
   workflow_dispatch:
     inputs:
       episode_tag:
@@ -17,7 +21,7 @@ permissions:
 
 jobs:
   render:
-    name: Render ${{ inputs.episode_tag }} (Encrypted)
+    name: Render Happy Cadence (Encrypted)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -29,6 +33,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Resolve episode tag & workers
+        id: meta
+        run: |
+          TAG="${{ inputs.episode_tag }}"
+          if [ -z "$TAG" ]; then
+            MSG="$(git log -1 --pretty=%s)"
+            TAG="$(echo "$MSG" | sed -n 's/.*bundle for \([a-zA-Z0-9._-]*\).*/\1/p')"
+          fi
+          [ -n "$TAG" ] || TAG="happy-cadence"
+          WORKERS="${{ inputs.workers }}"
+          [ -n "$WORKERS" ] || WORKERS="4"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "workers=$WORKERS" >> "$GITHUB_OUTPUT"
+          echo "Rendering tag=$TAG workers=$WORKERS"
 
       - name: Install ffmpeg & openssl
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg openssl
@@ -52,7 +71,7 @@ jobs:
       - name: Render 1080p30 MP4 (fast JPEG pipe + bt709 + -14 LUFS)
         working-directory: /tmp/work
         run: |
-          node render_video.mjs --workers "${{ inputs.workers }}"
+          node render_video.mjs --workers "${{ steps.meta.outputs.workers }}"
           ls -lh out/
 
       - name: Encrypt finished MP4 & proof sheet
@@ -77,7 +96,7 @@ jobs:
 
       - name: Publish encrypted GitHub Release
         run: |
-          TAG="render-${{ inputs.episode_tag }}-${{ github.run_number }}"
+          TAG="render-${{ steps.meta.outputs.tag }}-${{ github.run_number }}"
           gh release create "$TAG" /tmp/release_assets/*.enc \
             --title "Encrypted Render $TAG" \
-            --notes "Happy Cadence (${{ inputs.episode_tag }}) encrypted with AES-256-CBC (PBKDF2 SHA-256)."
+            --notes "Happy Cadence (${{ steps.meta.outputs.tag }}) encrypted with AES-256-CBC (PBKDF2 SHA-256)."
