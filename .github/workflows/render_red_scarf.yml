@@ -1,0 +1,114 @@
+name: Render Red Scarf Chronicles Encrypted
+
+on:
+  push:
+    branches: [red-scarf]
+    paths:
+      - "bundle/episode.tar.gz.enc"
+  workflow_dispatch:
+    inputs:
+      episode_tag:
+        description: "Release tag label (e.g. red-scarf-ep01, red-scarf-ep02)"
+        required: true
+        default: "red-scarf-ep01"
+      workers:
+        description: "Parallel Chromium worker pages (2-4 recommended on ubuntu-latest)"
+        required: false
+        default: "4"
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    name: Render Red Scarf Chronicles (Encrypted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RENDER_KEY: ${{ secrets.RENDER_KEY }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve episode tag & workers
+        id: meta
+        run: |
+          TAG="${{ inputs.episode_tag }}"
+          if [ -z "$TAG" ]; then
+            MSG="$(git log -1 --pretty=%s)"
+            TAG="$(echo "$MSG" | sed -n 's/.*bundle for \([a-zA-Z0-9._-]*\).*/\1/p')"
+          fi
+          [ -n "$TAG" ] || TAG="red-scarf"
+          WORKERS="${{ inputs.workers }}"
+          [ -n "$WORKERS" ] || WORKERS="4"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "workers=$WORKERS" >> "$GITHUB_OUTPUT"
+          echo "Rendering tag=$TAG workers=$WORKERS"
+
+      - name: Install ffmpeg & openssl
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg openssl
+
+      - name: Decrypt episode bundle
+        run: |
+          test -n "$RENDER_KEY" || { echo "RENDER_KEY secret missing"; exit 1; }
+          mkdir -p /tmp/work /tmp/release_assets
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -in bundle/episode.tar.gz.enc \
+            -pass env:RENDER_KEY \
+          | tar -xz -C /tmp/work
+          ls -la /tmp/work
+
+      - name: Install Node dependencies
+        working-directory: /tmp/work
+        run: |
+          npm install --no-audit --no-fund
+
+      - name: Build & Render 16:9 + 9:16 MP4s
+        working-directory: /tmp/work
+        run: |
+          npm run build
+          if [ -f render_video.mjs ]; then
+            npm run render
+          fi
+          if [ -f render_short.mjs ]; then
+            npm run render:short
+          fi
+          ls -lh renders/ out/ 2>/dev/null || true
+
+      - name: Encrypt finished MP4s & key proofs
+        working-directory: /tmp/work
+        run: |
+          FOUND=0
+          for mp4 in renders/*.mp4 out/*.mp4; do
+            if [ -f "$mp4" ]; then
+              base="$(basename "$mp4")"
+              openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+                -in "$mp4" \
+                -out "/tmp/release_assets/${base}.enc" \
+                -pass env:RENDER_KEY
+              FOUND=$((FOUND + 1))
+            fi
+          done
+          [ "$FOUND" -gt 0 ] || { echo "No MP4 found in renders/ or out/"; exit 1; }
+          for pf in proof/proof_sheet.png proof/thumbnail.jpg proof/short_preview.png; do
+            if [ -f "$pf" ]; then
+              base="$(basename "$pf")"
+              openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+                -in "$pf" \
+                -out "/tmp/release_assets/${base}.enc" \
+                -pass env:RENDER_KEY
+            fi
+          done
+          rm -rf /tmp/work
+          ls -lh /tmp/release_assets/
+
+      - name: Publish encrypted GitHub Release
+        run: |
+          TAG="render-${{ steps.meta.outputs.tag }}-${{ github.run_number }}"
+          gh release create "$TAG" /tmp/release_assets/*.enc \
+            --title "Encrypted Render $TAG" \
+            --notes "Red Scarf Chronicles (${{ steps.meta.outputs.tag }}) encrypted with AES-256-CBC (PBKDF2 SHA-256)."
